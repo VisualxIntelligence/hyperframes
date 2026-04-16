@@ -1,7 +1,12 @@
 import { parseGsapScript } from "../../parsers/gsapParser";
 import type { LintContext, HyperframeLintFinding } from "../context";
 import type { OpenTag } from "../utils";
-import { readAttr, truncateSnippet, WINDOW_TIMELINE_ASSIGN_PATTERN } from "../utils";
+import {
+  readAttr,
+  truncateSnippet,
+  getSceneElements,
+  WINDOW_TIMELINE_ASSIGN_PATTERN,
+} from "../utils";
 
 // ── GSAP-specific types ────────────────────────────────────────────────────
 
@@ -546,10 +551,7 @@ export const gsapRules: Array<(ctx: LintContext) => HyperframeLintFinding[]> = [
     const findings: HyperframeLintFinding[] = [];
 
     // Detect multi-scene compositions: multiple elements with "scene" in their id
-    const sceneElements = tags.filter((t) => {
-      const id = readAttr(t.raw, "id") || "";
-      return /^scene\d+$/i.test(id);
-    });
+    const sceneElements = getSceneElements(tags);
     if (sceneElements.length < 2) return findings;
 
     for (const script of scripts) {
@@ -575,6 +577,131 @@ export const gsapRules: Array<(ctx: LintContext) => HyperframeLintFinding[]> = [
               "When scrubbing or when tweens conflict, the scene may remain partially visible and overlap the next scene.",
             fixHint: `Add \`tl.set("#${id}", { visibility: "hidden" }, <exit-end-time>)\` after the scene's exit tweens.`,
           });
+        }
+      }
+    }
+    return findings;
+  },
+
+  // tl_from_in_multiscene — flag tl.from() in multi-scene compositions
+  ({ scripts, tags }) => {
+    const findings: HyperframeLintFinding[] = [];
+
+    const sceneElements = getSceneElements(tags);
+    if (sceneElements.length < 2) return findings;
+
+    const firstSceneId = sceneElements[0] ? readAttr(sceneElements[0].raw, "id") || "" : "";
+
+    for (const script of scripts) {
+      const content = script.content;
+      const fromPattern = /tl\.(from|fromTo)\s*\(\s*["'`]([^"'`]+)["'`]/g;
+      let match: RegExpExecArray | null;
+      while ((match = fromPattern.exec(content)) !== null) {
+        const method = match[1];
+        const selector = match[2] || "";
+
+        // Skip scene 1 — tl.from is safe at time 0
+        if (selector === `#${firstSceneId}` || selector.startsWith(`#${firstSceneId} `)) continue;
+        // Skip selectors that match the first scene's number prefix (exact match, not prefix)
+        const selectorNum = selector.match(/^[#.]s(\d+)-/)?.[1];
+        const firstNum = firstSceneId.replace("scene", "");
+        if (selectorNum === firstNum) continue;
+
+        findings.push({
+          code: "tl_from_in_multiscene",
+          severity: "warning",
+          message:
+            `tl.${method}("${truncateSnippet(selector, 40)}") in a multi-scene composition. ` +
+            "Use tl.set() at time 0 to hide, then tl.to() to animate in. " +
+            "tl.from() causes elements to flash visible before their entrance.",
+          fixHint:
+            `Replace with: tl.set("${truncateSnippet(selector, 30)}", { opacity: 0, ... }, 0); ` +
+            `tl.to("${truncateSnippet(selector, 30)}", { opacity: 1, ... }, startTime);`,
+        });
+      }
+    }
+    return findings;
+  },
+
+  // late_init_set — flag tl.set with opacity:0 at time > 0 in multi-scene
+  ({ scripts, tags }) => {
+    const findings: HyperframeLintFinding[] = [];
+
+    const sceneElements = getSceneElements(tags);
+    if (sceneElements.length < 2) return findings;
+
+    for (const script of scripts) {
+      const content = script.content;
+      const setPattern =
+        /tl\.set\s*\(\s*["'`]([^"'`]+)["'`]\s*,\s*\{([^}]+)\}\s*,\s*([\w.+\-* ]+)\s*\)/g;
+      let match: RegExpExecArray | null;
+      while ((match = setPattern.exec(content)) !== null) {
+        const selector = match[1] || "";
+        const vars = match[2] || "";
+        const timeExpr = (match[3] || "").trim();
+
+        // Only care about sets that include opacity: 0 or autoAlpha: 0 (initialization sets)
+        // Use negative lookahead to avoid matching opacity: 0.5, 0.3, etc.
+        if (!/(?:opacity|autoAlpha)\s*:\s*0(?![.\d])/.test(vars)) continue;
+        // Skip visibility: hidden kills
+        if (/visibility/.test(vars)) continue;
+
+        // Check if time is zero — skip if so
+        const numTime = parseFloat(timeExpr);
+        if (numTime === 0) continue;
+
+        if (Number.isFinite(numTime)) {
+          // Literal number > 0
+          findings.push({
+            code: "late_init_set",
+            severity: "warning",
+            message:
+              `tl.set("${truncateSnippet(selector, 40)}", { opacity: 0 }) at time ${timeExpr}s instead of 0. ` +
+              "Elements must be hidden from time 0 to prevent flashing when transitions reveal scenes early.",
+            fixHint: `Move to time 0: tl.set("${truncateSnippet(selector, 30)}", { opacity: 0, ... }, 0);`,
+          });
+        } else {
+          // Variable expression — flag as potentially late
+          findings.push({
+            code: "late_init_set",
+            severity: "warning",
+            message:
+              `tl.set("${truncateSnippet(selector, 40)}", { opacity: 0 }) at time "${truncateSnippet(timeExpr, 20)}" — should be 0. ` +
+              "Init sets must fire at time 0 to prevent flash during transitions.",
+            fixHint: `Move to time 0: tl.set("${truncateSnippet(selector, 30)}", { opacity: 0, ... }, 0);`,
+          });
+        }
+      }
+    }
+    return findings;
+  },
+
+  // scene_position_override — flag CSS that overrides scaffold positioning on scene containers
+  ({ tags, styles }) => {
+    const findings: HyperframeLintFinding[] = [];
+
+    const sceneElements = getSceneElements(tags);
+    if (sceneElements.length < 2) return findings;
+
+    const sceneIds = new Set(sceneElements.map((t) => readAttr(t.raw, "id") || ""));
+
+    for (const style of styles) {
+      const content = style.content;
+      for (const sceneId of sceneIds) {
+        const rulePattern = new RegExp(`#${sceneId}\\s*\\{([^}]+)\\}`, "g");
+        let match: RegExpExecArray | null;
+        while ((match = rulePattern.exec(content)) !== null) {
+          const body = match[1] || "";
+          const posMatch = body.match(/position\s*:\s*(relative|static|fixed)/);
+          if (posMatch) {
+            findings.push({
+              code: "scene_position_override",
+              severity: "error",
+              elementId: sceneId,
+              message: `#${sceneId} sets position: ${posMatch?.[1]} — this overrides the scaffold's position: absolute and pushes the scene off-screen.`,
+              fixHint: `Remove the position property from #${sceneId} CSS. The scaffold owns scene container positioning.`,
+            });
+          }
         }
       }
     }
