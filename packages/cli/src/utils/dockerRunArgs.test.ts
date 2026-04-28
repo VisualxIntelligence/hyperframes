@@ -7,6 +7,7 @@ const BASE: DockerRenderOptions = {
   format: "mp4",
   workers: 4,
   gpu: false,
+  gpuCapture: false,
   hdr: false,
   crf: undefined,
   videoBitrate: undefined,
@@ -53,7 +54,15 @@ describe("buildDockerRunArgs", () => {
     expect(
       buildDockerRunArgs({
         ...FIXED_INPUT,
-        options: { ...BASE, gpu: true, hdr: true, crf: 18, videoBitrate: undefined, quiet: true },
+        options: {
+          ...BASE,
+          gpu: true,
+          gpuCapture: true,
+          hdr: true,
+          crf: 18,
+          videoBitrate: undefined,
+          quiet: true,
+        },
       }),
     ).toMatchInlineSnapshot(`
       [
@@ -84,6 +93,7 @@ describe("buildDockerRunArgs", () => {
         "18",
         "--quiet",
         "--gpu",
+        "--gpu-capture",
         "--hdr",
       ]
     `);
@@ -105,20 +115,71 @@ describe("buildDockerRunArgs", () => {
     expect(args).not.toContain("--hdr");
   });
 
-  it("requests host GPU passthrough only when gpu is enabled", () => {
-    const off = buildDockerRunArgs({ ...FIXED_INPUT, options: BASE });
-    expect(off).not.toContain("--gpus");
-    expect(off).not.toContain("--gpu");
+  // Forwarding gap caught in PR #471 review: --gpu-capture is plumbed
+  // through host env (process.env.HYPERFRAMES_GPU_CAPTURE), which the
+  // container never sees. The containerized CLI must receive the flag
+  // explicitly so it can re-export the env var inside the container before
+  // its engine workers spawn.
+  it("forwards --gpu-capture to the container when gpuCapture is enabled", () => {
+    const args = buildDockerRunArgs({
+      ...FIXED_INPUT,
+      options: { ...BASE, gpuCapture: true },
+    });
+    expect(args).toContain("--gpu-capture");
+  });
 
-    const on = buildDockerRunArgs({
+  it("omits --gpu-capture when gpuCapture is disabled", () => {
+    const args = buildDockerRunArgs({ ...FIXED_INPUT, options: BASE });
+    expect(args).not.toContain("--gpu-capture");
+  });
+
+  it("--gpu-capture and --gpu forward independently into the container", () => {
+    // The two CLI flags do separate things (NVENC encode vs hardware frame
+    // capture) — each is forwarded on its own so the containerized CLI can
+    // re-enable just the one the user asked for.
+    const captureOnly = buildDockerRunArgs({
+      ...FIXED_INPUT,
+      options: { ...BASE, gpuCapture: true },
+    });
+    expect(captureOnly).toContain("--gpu-capture");
+    expect(captureOnly).not.toContain("--gpu");
+
+    const encodeOnly = buildDockerRunArgs({
       ...FIXED_INPUT,
       options: { ...BASE, gpu: true },
     });
-    // `--gpus all` is a docker run flag (host passthrough); `--gpu` is the
-    // hyperframes CLI flag forwarded into the container — both must be set.
-    expect(on).toContain("--gpus");
-    expect(on).toContain("all");
-    expect(on).toContain("--gpu");
+    expect(encodeOnly).toContain("--gpu");
+    expect(encodeOnly).not.toContain("--gpu-capture");
+  });
+
+  // Footgun caught in PR #471 review: --gpu-capture without --gpu used to
+  // forward the flag into the container but never request host GPU passthrough,
+  // so Chromium silently fell back to swiftshader. Either flag on its own
+  // implies `--gpus all` now.
+  it("requests host GPU passthrough when --gpu OR --gpu-capture is enabled", () => {
+    const off = buildDockerRunArgs({ ...FIXED_INPUT, options: BASE });
+    expect(off).not.toContain("--gpus");
+
+    const encodeOnly = buildDockerRunArgs({
+      ...FIXED_INPUT,
+      options: { ...BASE, gpu: true },
+    });
+    expect(encodeOnly).toContain("--gpus");
+    expect(encodeOnly).toContain("all");
+
+    const captureOnly = buildDockerRunArgs({
+      ...FIXED_INPUT,
+      options: { ...BASE, gpuCapture: true },
+    });
+    expect(captureOnly).toContain("--gpus");
+    expect(captureOnly).toContain("all");
+
+    // `--gpus all` should appear exactly once even when both flags are set.
+    const both = buildDockerRunArgs({
+      ...FIXED_INPUT,
+      options: { ...BASE, gpu: true, gpuCapture: true },
+    });
+    expect(both.filter((a) => a === "--gpus")).toHaveLength(1);
   });
 
   it("forwards every renderer-shaped option (regression tripwire for silent drops)", () => {
@@ -130,6 +191,7 @@ describe("buildDockerRunArgs", () => {
         format: "webm",
         workers: 8,
         gpu: true,
+        gpuCapture: true,
         hdr: true,
         crf: 16,
         videoBitrate: undefined,
@@ -147,6 +209,7 @@ describe("buildDockerRunArgs", () => {
     expect(args).toContain("16");
     expect(args).toContain("--quiet");
     expect(args).toContain("--gpu");
+    expect(args).toContain("--gpu-capture");
     expect(args).toContain("--hdr");
   });
 

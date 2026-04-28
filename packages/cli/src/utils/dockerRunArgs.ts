@@ -24,6 +24,7 @@ export interface DockerRenderOptions {
   format: "mp4" | "webm" | "mov";
   workers: number;
   gpu: boolean;
+  gpuCapture: boolean;
   hdr: boolean;
   crf?: number;
   videoBitrate?: string;
@@ -38,8 +39,11 @@ export function buildDockerRunArgs(input: DockerRunArgsInput): string[] {
     "--platform",
     "linux/amd64",
     "--shm-size=2g",
-    // GPU encoding requires host GPU passthrough.
-    ...(options.gpu ? ["--gpus", "all"] : []),
+    // GPU encoding (--gpu) needs NVENC; hardware frame capture (--gpu-capture)
+    // needs ANGLE talking to the host GPU. Either flag, on its own, requires
+    // `--gpus all` — without it, Chromium silently falls back to swiftshader
+    // inside the container and the user gets no perf benefit.
+    ...(options.gpu || options.gpuCapture ? ["--gpus", "all"] : []),
     "-v",
     `${projectDir}:/project:ro`,
     "-v",
@@ -60,6 +64,10 @@ export function buildDockerRunArgs(input: DockerRunArgsInput): string[] {
     ...(options.videoBitrate ? ["--video-bitrate", options.videoBitrate] : []),
     ...(options.quiet ? ["--quiet"] : []),
     ...(options.gpu ? ["--gpu"] : []),
+    // The containerized CLI re-runs `hyperframes render` with this flag,
+    // which exports HYPERFRAMES_GPU_CAPTURE=true inside the container before
+    // the engine workers spawn — same code path as a local render.
+    ...(options.gpuCapture ? ["--gpu-capture"] : []),
     ...(options.hdr ? ["--hdr"] : []),
   ];
 }
